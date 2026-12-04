@@ -15,3 +15,10 @@
 ### Camellia
 
 - Camelia/Camelia.cs -- основной файл алгоритма Camellia
+
+### Файлы, взятые из первой лабораторной работы
+
+- Lab1ImportedStaff/CipherContext.cs -- паддинги и шифрование файлов с режимами (и обратные им)
+- Lab1ImportedStaff/CryptoModes.cs -- файл с именами паддингов и режимов шифрования
+- Lab1ImportedStaff/Interfaces.cs -- интерфейсы, реализуемые алгоритмами шифрования (чтобы под CipherContext.cs подходило)
+

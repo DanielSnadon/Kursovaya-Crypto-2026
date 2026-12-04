@@ -7,30 +7,43 @@ using System.Text;
 using System.Threading.Tasks;
 using CryptoLab1;
 
-// Camellia & RC5 tests
+// Camellia & RC5 & DiffieHellman
 
 await CheckCipher(new Rc5(), new Rc5());
 await CheckCipher(new Camellia(), new Camellia());
 
 static async Task CheckCipher(IBlockCipher sender, IBlockCipher receiver)
 {
-    byte[] message = Encoding.UTF8.GetBytes("Six-Seven");
-    byte[] key = RandomNumberGenerator.GetBytes(16);
+    var alice = new DiffieHellman();
+    var bob = new DiffieHellman();
+
+    byte[] aliceSecret = alice.ComputeSharedSecret(bob.PublicKey);
+    byte[] bobSecret = bob.ComputeSharedSecret(alice.PublicKey);
+
+    byte[] salt = RandomNumberGenerator.GetBytes(32);
+    byte[] info = Encoding.UTF8.GetBytes("Kursovaya-Crypto/v1/session-key");
+
+    byte[] aliceKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, aliceSecret, 16, salt, info);
+
+    byte[] bobKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, bobSecret, 16, salt, info);
+
+    if (!CryptographicOperations.FixedTimeEquals(aliceKey, bobKey))
+        throw new InvalidOperationException("Сеансовые ключи различаются.");
+
+    byte[] message = Encoding.UTF8.GetBytes("Test");
     byte[] iv = RandomNumberGenerator.GetBytes(sender.BlockSizeBytes);
 
     var encryptor = new CipherContext(
-        sender, key, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
+        sender, aliceKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
 
     var decryptor = new CipherContext(
-        receiver, key, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
+        receiver, bobKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
 
     byte[] ciphertext = await encryptor.EncryptAsync(message);
     byte[] restored = await decryptor.DecryptAsync(ciphertext);
 
-    string name = sender.GetType().Name;
-
     if (!message.SequenceEqual(restored))
-        throw new InvalidOperationException($"{name}: байты не совпали!!!");
+        throw new InvalidOperationException("Сообщение восстановилось с ошибкой.");
 
-    Console.WriteLine($"{name}: NICE!");
+    Console.WriteLine($"{sender.GetType().Name}: DH + CBC NICE!");
 }
