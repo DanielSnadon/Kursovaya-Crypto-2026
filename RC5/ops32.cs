@@ -1,3 +1,5 @@
+using CryptoLab1;
+
 internal static class ops32
 {
     public static uint Add(uint left, uint right)

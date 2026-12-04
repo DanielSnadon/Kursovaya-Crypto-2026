@@ -1,8 +1,11 @@
 using System;
 using System.Buffers.Binary;
+using CryptoLab1;
 
-public sealed class Camellia
+public sealed class Camellia : IBlockCipher
 {
+    public int BlockSizeBytes => 16;
+    
     private static readonly byte[] sBox1 =
     {
         0x70, 0x82, 0x2C, 0xEC, 0xB3, 0x27, 0xC0, 0xE5, 0xE4, 0x85, 0x57, 0x35, 0xEA, 0x0C, 0xAE, 0x41,
@@ -256,7 +259,7 @@ public sealed class Camellia
 
     public byte[] EncryptBlock(byte[] block)
     {
-        var (whiteningKeys, roundKeys, layerKeys) = expandedKeys ?? throw new InvalidOperationException("Ошибка EncryptBlock: вызови setKey.");
+        var (whiteningKeys, roundKeys, layerKeys) = expandedKeys ?? throw new InvalidOperationException("Ошибка EncryptBlock: вызови сначала setKey.");
 
         var (left, right) = ReadBlockWords(block);
 

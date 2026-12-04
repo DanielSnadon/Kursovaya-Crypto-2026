@@ -1,9 +1,11 @@
 using System;
 using System.Buffers.Binary;
-
-public sealed class Rc5
+using CryptoLab1;
+public sealed class Rc5 : IBlockCipher
 {
     private uint[] subkeys = Array.Empty<uint>();
+
+    public int BlockSizeBytes => 8;
 
     public void SetKey(byte[] key)
     {
