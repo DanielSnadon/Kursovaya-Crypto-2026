@@ -28,22 +28,20 @@ static async Task CheckCipher(IBlockCipher sender, IBlockCipher receiver)
     byte[] bobKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, bobSecret, 16, salt, info);
 
     if (!CryptographicOperations.FixedTimeEquals(aliceKey, bobKey))
-        throw new InvalidOperationException("Сеансовые ключи различаются.");
+        throw new InvalidOperationException("Ошибка: сеансовые ключи различаются.");
 
-    byte[] message = Encoding.UTF8.GetBytes("Test");
+    byte[] message = Encoding.UTF8.GetBytes("Test #six-seven.");
     byte[] iv = RandomNumberGenerator.GetBytes(sender.BlockSizeBytes);
 
-    var encryptor = new CipherContext(
-        sender, aliceKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
+    var encryptor = new CipherContext(sender, aliceKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
 
-    var decryptor = new CipherContext(
-        receiver, bobKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
+    var decryptor = new CipherContext(receiver, bobKey, EncryptionMode.Cbc, PaddingScheme.Pkcs7, iv);
 
     byte[] ciphertext = await encryptor.EncryptAsync(message);
     byte[] restored = await decryptor.DecryptAsync(ciphertext);
 
     if (!message.SequenceEqual(restored))
-        throw new InvalidOperationException("Сообщение восстановилось с ошибкой.");
+        throw new InvalidOperationException("Ошибка: сообщение восстановилось с ошибкой.");
 
     Console.WriteLine($"{sender.GetType().Name}: DH + CBC NICE!");
 }
