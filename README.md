@@ -10,7 +10,7 @@
 <br>
 
 ### Работа работается...
-![cat](workenCat.gif)
+![cat](media/workenCat.gif)
 
 <br>
 
