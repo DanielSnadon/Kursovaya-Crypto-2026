@@ -1,160 +1,167 @@
-using System.Collections.Concurrent;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-using RabbitMQ.Client;
+using System.Security.Claims;
+using CryptoChat;
+using Microsoft.AspNetCore.Identity;
+using ConnectionFactory = RabbitMQ.Client.ConnectionFactory;
 
-var app = WebApplication.CreateBuilder(args).Build();
-var rooms = new ConcurrentDictionary<Guid, RoomExchange>();
+const string scheme = "ChatBearer";
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+builder.Services.AddAuthentication(scheme).AddBearerToken(scheme);
+builder.Services.AddAuthorization();
 
-var rabbitMq = new ConnectionFactory
+var app = builder.Build();
+var state = new ChatState();
+var hasher = new PasswordHasher<string>();
+var factory = new ConnectionFactory
 {
     Uri = new Uri(app.Configuration["RabbitMq:Uri"] ?? "amqp://chat_demo:chat_demo_local@127.0.0.1:5672/")
 };
+await using var connection = await factory.CreateConnectionAsync();
+var broker = new ChatBroker(connection);
 
-await using var rabbitConnection = await rabbitMq.CreateConnectionAsync();
-var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-
-app.MapPost("/rooms", (CreateRoom request) =>
+app.Use(async (context, next) =>
 {
-    if (request.AlicePublicKey is not { Length: 256 } || request.Salt is not { Length: 32 })
+    try { await next(); }
+    catch (ChatError error) when (!context.Response.HasStarted)
     {
-        return Results.BadRequest("Ошибка: неверная длина открытого значения или salt.");
+        context.Response.StatusCode = error.Status;
+        await context.Response.WriteAsJsonAsync(new { error = error.Message });
     }
+});
+app.UseAuthentication();
+app.UseAuthorization();
 
-    Guid id = Guid.NewGuid();
-    rooms[id] = new RoomExchange(request.AlicePublicKey, request.Salt, null);
+app.MapPost("/auth/register", (Credentials request) =>
+{
+    string? login = request.Login?.Trim();
+    if (login is not { Length: > 0 and <= 64 } ||
+        !login.All(ch => char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-') ||
+        string.IsNullOrEmpty(request.Password))
+        throw new ChatError(400, "Укажи пароль и логин до 64 символов. В логине допустимы буквы, цифры, точка, дефис и подчёркивание.");
 
-    return Results.Created($"/rooms/{id}", id);
+    if (!state.Register(login, hasher.HashPassword(login, request.Password)))
+        throw new ChatError(409, "Логин уже занят.");
+    return Results.StatusCode(201);
 });
 
-app.MapPut("/rooms/{id:guid}/answer", (Guid id, AnswerRoom request) =>
+app.MapPost("/auth/login", (Credentials request) =>
 {
-    if (request.BobPublicKey is not { Length: 256 })
-        return Results.BadRequest("Ошибка: неверная длина открытого значения.");
+    var account = state.Account(request.Login?.Trim() ?? "");
+    if (account is not { } found || string.IsNullOrEmpty(request.Password) ||
+        hasher.VerifyHashedPassword(found.Login, found.Hash, request.Password) == PasswordVerificationResult.Failed)
+        return Results.Unauthorized();
 
-    if (!rooms.TryGetValue(id, out var room))
-        return Results.NotFound();
-
-    if (room.BobPublicKey is { } savedKey)
-    {
-        if (savedKey.SequenceEqual(request.BobPublicKey))
-            return Results.Ok(room);
-
-        return Results.Conflict("Ошибка: ответ для этой комнаты уже сохранён.");
-    }
-
-    var answeredRoom = room with { BobPublicKey = request.BobPublicKey };
-    if (!rooms.TryUpdate(id, answeredRoom, room))
-        return Results.Conflict("Ошибка: комната уже обновлена другим запросом.");
-
-    return Results.Ok(answeredRoom);
+    var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, found.Login)], scheme);
+    return Results.SignIn(new ClaimsPrincipal(identity), authenticationScheme: scheme);
 });
 
-app.MapGet("/rooms/{id:guid}", (Guid id) =>
+var api = app.MapGroup("").RequireAuthorization();
+api.MapGet("/auth/me", (ClaimsPrincipal user) => new UserName(Login(user)));
+api.MapGet("/contacts", (ClaimsPrincipal user) => state.Contacts(Login(user)));
+api.MapPost("/contacts", (ClaimsPrincipal user, UserName peer) =>
 {
-    if (!rooms.TryGetValue(id, out var room))
-        return Results.NotFound();
-
-    return Results.Ok(room);
+    state.Invite(Login(user), peer.Login);
+    return Results.NoContent();
+});
+api.MapPut("/contacts/{peer}", (ClaimsPrincipal user, string peer, ContactDecision decision) =>
+{
+    state.Decide(Login(user), peer, decision.Accept);
+    return Results.NoContent();
+});
+api.MapDelete("/contacts/{peer}", (ClaimsPrincipal user, string peer) =>
+{
+    state.RemoveContact(Login(user), peer);
+    return Results.NoContent();
 });
 
-app.MapPost("/rooms/{id:guid}/messages/{recipient}", async (Guid id, string recipient, EncryptedMessage message, CancellationToken cancellationToken) =>
+api.MapGet("/rooms", (ClaimsPrincipal user) => state.Rooms(Login(user)));
+api.MapGet("/rooms/{id:guid}", (ClaimsPrincipal user, Guid id) => state.Room(Login(user), id));
+api.MapPost("/rooms", (ClaimsPrincipal user, OpenRoom request) =>
 {
-    if (recipient is not ("alice" or "bob"))
+    var room = state.Open(Login(user), request);
+    return Results.Created($"/rooms/{room.Id}", room);
+});
+api.MapPut("/rooms/{id:guid}/connection", (ClaimsPrincipal user, Guid id, JoinRoom request) =>
+    state.Join(Login(user), id, request.PublicKey));
+api.MapDelete("/rooms/{id:guid}/connection", (ClaimsPrincipal user, Guid id, bool? both) =>
+    state.Leave(Login(user), id, both == true, false));
+api.MapDelete("/rooms/{id:guid}", async (ClaimsPrincipal user, Guid id, CancellationToken token) =>
+{
+    state.Room(Login(user), id);
+    var gate = broker.RoomLock(id);
+    await gate.WaitAsync(token);
+    try
     {
-        return Results.BadRequest("Ошибка: получатель должен быть alice или bob.");
+        var room = state.Leave(Login(user), id, true, true);
+        await broker.DeleteAsync(room, CancellationToken.None);
+        return Results.NoContent();
     }
-
-    if (!rooms.TryGetValue(id, out var room))
-        return Results.NotFound();
-
-    if (room.BobPublicKey is null)
-        return Results.Conflict("Боб ещё не ответил.");
-
-    if (message.Iv is not { Length: 8 or 16 } ||
-        message.Ciphertext is not { Length: > 0 } ||
-        message.Ciphertext.Length % message.Iv.Length != 0)
-    {
-        return Results.BadRequest("Некорректный размер IV или шифртекста.");
-    }
-
-    var options = new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true);
-
-    await using var channel = await rabbitConnection.CreateChannelAsync(options, cancellationToken);
-
-    string queue = await DeclareRoomQueueAsync(channel, id, recipient, cancellationToken);
-    byte[] body = JsonSerializer.SerializeToUtf8Bytes(message, json);
-
-    await channel.BasicPublishAsync(
-        exchange: "",
-        routingKey: queue,
-        mandatory: true,
-        basicProperties: new BasicProperties { ContentType = "application/json" },
-        body: body,
-        cancellationToken: cancellationToken);
-
-    return Results.Accepted();
+    finally { gate.Release(); }
 });
 
-app.MapPost("/rooms/{id:guid}/messages/{recipient}/receive", async (Guid id, string recipient, HttpContext context) =>
+api.MapPost("/rooms/{id:guid}/messages", async (
+    ClaimsPrincipal user, Guid id, EncryptedFragment fragment, CancellationToken token) =>
 {
-    if (recipient is not ("alice" or "bob"))
+    string login = Login(user);
+    state.Room(login, id);
+    var gate = broker.RoomLock(id);
+    await gate.WaitAsync(token);
+    try
     {
-        context.Response.StatusCode = StatusCodes.Status400BadRequest;
-        return;
+        var room = state.Room(login, id);
+        if (!room.Ready) throw new ChatError(409, "Оба участника должны быть подключены.");
+        ValidateFragment(room.Settings, fragment);
+        await broker.SendAsync(room, room.Peer(login), fragment, token);
+        state.TrackDelivery(id, login, fragment);
+        return Results.Accepted();
     }
-
-    if (!rooms.TryGetValue(id, out var room))
-    {
-        context.Response.StatusCode = StatusCodes.Status404NotFound;
-        return;
-    }
-
-    if (room.BobPublicKey is null)
-    {
-        context.Response.StatusCode = StatusCodes.Status409Conflict;
-        return;
-    }
-
-    CancellationToken cancellationToken = context.RequestAborted;
-
-    await using var channel = await rabbitConnection.CreateChannelAsync(cancellationToken: cancellationToken);
-
-    string queue = await DeclareRoomQueueAsync(channel, id, recipient, cancellationToken);
-    var delivery = await channel.BasicGetAsync(queue, autoAck: false, cancellationToken: cancellationToken);
-
-    if (delivery is null)
-    {
-        context.Response.StatusCode = StatusCodes.Status204NoContent;
-        return;
-    }
-
-    context.Response.ContentType = "application/json";
-    context.Response.Headers.CacheControl = "no-store";
-    context.Response.ContentLength = delivery.Body.Length;
-
-    await context.Response.Body.WriteAsync(delivery.Body, cancellationToken);
-    await context.Response.CompleteAsync();
-
-    await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
+    finally { gate.Release(); }
 });
 
-await app.RunAsync("http://127.0.0.1:6767");
-
-static async Task<string> DeclareRoomQueueAsync(
-    IChannel channel, Guid id, string recipient, CancellationToken cancellationToken)
+api.MapPost("/rooms/{id:guid}/messages/receive", async (Guid id, HttpContext context) =>
 {
-    string queue = $"chat-{id:N}-to-{recipient}";
+    string login = Login(context.User);
+    state.Room(login, id);
+    var gate = broker.RoomLock(id);
+    await gate.WaitAsync(context.RequestAborted);
+    try
+    {
+        var room = state.Room(login, id);
+        if (room.Closed || !room.IsOnline(login)) throw new ChatError(409, "Подключись к чату.");
+        await broker.DeliverAsync(room, login, context);
+    }
+    finally { gate.Release(); }
+});
 
-    await channel.QueueDeclareAsync(
-        queue, durable: false, exclusive: true, autoDelete: false,
-        arguments: null, cancellationToken: cancellationToken);
+api.MapGet("/rooms/{id:guid}/delivery", (ClaimsPrincipal user, Guid id) =>
+    state.DeliveryUpdates(Login(user), id));
+api.MapPut("/rooms/{id:guid}/delivery/{message:guid}", (ClaimsPrincipal user, Guid id, Guid message, DeliveryReceipt receipt) =>
+{
+    state.RecordReceipt(Login(user), id, message, receipt.Status);
+    return Results.NoContent();
+});
 
-    return queue;
+await app.RunAsync(app.Configuration["Chat:ListenUrl"] ?? "http://127.0.0.1:6767");
+
+static string Login(ClaimsPrincipal user) => user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+static void ValidateFragment(ChatSettings settings, EncryptedFragment fragment)
+{
+    int ivSize = settings.Mode == CryptoLab1.EncryptionMode.Ecb ? 0 : settings.BlockSize;
+    int deltaSize = settings.Mode == CryptoLab1.EncryptionMode.RandomDelta ? settings.BlockSize : 0;
+    int partSize = fragment.Attachment ? EncryptedFragment.AttachmentPartSize : EncryptedFragment.PartSize;
+    int maxParts = fragment.Attachment ? int.MaxValue : EncryptedFragment.MaxParts;
+    bool validPayload = fragment.Count == 0
+        ? fragment.Index == 0 && fragment.PlainLength == 0 && fragment.Ciphertext is { Length: 0 }
+        : fragment.Count >= 1 && fragment.Count <= maxParts &&
+          fragment.Index >= 0 && fragment.Index < fragment.Count &&
+          fragment.PlainLength > 0 && fragment.PlainLength <= partSize &&
+          (fragment.Attachment && fragment.Index == 0 || fragment.Index == fragment.Count - 1 ||
+              fragment.PlainLength == partSize) &&
+          fragment.Ciphertext is { Length: > 0 } && fragment.Ciphertext.Length <= partSize + 16 &&
+          fragment.Ciphertext.Length % settings.BlockSize == 0;
+    if (!validPayload || fragment.MessageId == Guid.Empty || fragment.Tag is not { Length: 32 } ||
+        fragment.Iv is null || fragment.Iv.Length != ivSize ||
+        fragment.Delta is null || fragment.Delta.Length != deltaSize)
+        throw new ChatError(400, "Некорректный зашифрованный фрагмент.");
 }
-
-record EncryptedMessage(byte[] Iv, byte[] Ciphertext);
-record CreateRoom(byte[] AlicePublicKey, byte[] Salt);
-record AnswerRoom(byte[] BobPublicKey);
-record RoomExchange(byte[] AlicePublicKey, byte[] Salt, byte[]? BobPublicKey);
