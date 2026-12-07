@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CryptoChat</title>
+  <link rel="stylesheet" href="/chat.css">
+  <script type="module" src="/chat.js?v=3"></script>
+</head>
+<body>
+  <header>
+    <h1>CryptoChat</h1>
+    <div id="account" hidden><span id="login-label"></span> <button id="logout" type="button">Выйти</button></div>
+  </header>
+  <p id="notice" role="status" aria-live="polite"></p>
+
+  <form id="auth" class="auth">
+    <h2>Вход</h2>
+    <label>Логин <input name="login" required autocomplete="username"></label>
+    <label>Пароль <input name="password" type="password" required autocomplete="current-password"></label>
+    <div class="row"><button type="submit">Войти</button><button type="submit" id="register">Регистрация</button></div>
+  </form>
+
+  <main id="workspace" hidden>
+    <aside>
+      <section>
+        <h2>Контакты</h2>
+        <form id="invite" class="row">
+          <input name="login" aria-label="Логин контакта" placeholder="Логин" required>
+          <button>Добавить</button>
+        </form>
+        <ul id="contacts"></ul>
+      </section>
+      <section>
+        <h2>Новый чат</h2>
+        <form id="create-room">
+          <label>Контакт <select name="peer" required></select></label>
+          <label>Алгоритм <select name="algorithm"><option value="0">Camellia</option><option value="1">RC5</option></select></label>
+          <label>Режим <select name="mode">
+            <option value="0">ECB</option><option value="1" selected>CBC</option><option value="2">PCBC</option>
+            <option value="3">CFB</option><option value="4">OFB</option><option value="5">CTR</option><option value="6">Random Delta</option>
+          </select></label>
+          <label>Набивка <select name="padding">
+            <option value="0">Zeros</option><option value="1">ANSI X.923</option>
+            <option value="2" selected>PKCS7</option><option value="3">ISO 10126</option>
+          </select></label>
+          <button>Создать чат</button>
+        </form>
+      </section>
+      <section>
+        <h2>Чаты</h2>
+        <ul id="rooms"></ul>
+      </section>
+    </aside>
+
+    <section id="conversation" aria-label="Чат" hidden>
+      <h2 id="room-title"></h2>
+      <p id="room-status"></p>
+      <div class="row">
+        <button id="connect" type="button">Подключиться</button>
+        <button id="disconnect" type="button">Отключиться</button>
+        <button id="disconnect-both" type="button">Отключить обоих</button>
+        <button id="close-room" type="button">Закрыть чат</button>
+      </div>
+      <ol id="messages" aria-label="История сообщений"></ol>
+      <form id="send">
+        <label>Сообщение <textarea name="text" rows="3"></textarea></label>
+        <label>Файл <input name="file" type="file"></label>
+        <button id="send-message">Отправить</button>
+      </form>
+      <div class="operations">
+        <div>
+          <label for="send-progress">Отправка <output id="send-stage"></output></label>
+          <progress id="send-progress" max="1" value="0"></progress>
+          <button id="cancel-send" type="button">Отменить отправку</button>
+        </div>
+        <div>
+          <label for="receive-progress">Приём <output id="receive-stage"></output></label>
+          <progress id="receive-progress" max="1" value="0"></progress>
+          <button id="pause-receive" type="button">Отменить приём</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
