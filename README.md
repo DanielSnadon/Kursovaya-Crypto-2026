@@ -3,8 +3,25 @@
 ## Student: Федосов Д.А. М8О-312БВ-24
 - - -
 
-<br>
-<br>
+#### Запуск
+
+Из корня репозитория:
+
+```bash
+docker compose up -d --wait
+dotnet run --project CryptoChat.Server --no-launch-profile
+```
+
+В двух других терминалах:
+
+```bash
+Chat__Profile=alice Chat__ListenUrl=http://127.0.0.1:6770 dotnet run --project CryptoChat.Client --no-launch-profile
+```
+
+```bash
+Chat__Profile=bob Chat__ListenUrl=http://127.0.0.1:6771 dotnet run --project CryptoChat.Client --no-launch-profile
+```
+
 <br>
 <br>
 <br>
@@ -12,25 +29,7 @@
 ### Работа работается...
 ![cat](media/workenCat.gif)
 
-<br>
-
 #### [Список файлов курсовой работы и их предназначение](fileInfo.md)
-
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
-<br>
 
 - - -
 ## Current total number of visits of all repositories related to 5 semester.
