@@ -1,7 +1,7 @@
 using System.Numerics;
 using System.Security.Cryptography;
 
-internal sealed class DiffieHellman
+public sealed class DiffieHellman
 {
     private const int ElementByteCount = 256;
     private static readonly BigInteger Modulus = new(
@@ -26,13 +26,22 @@ internal sealed class DiffieHellman
 
     public byte[] PublicKey { get; }
 
-    public DiffieHellman()
+    public DiffieHellman() : this(GeneratePrivateExponent()) { }
+
+    public DiffieHellman(ReadOnlySpan<byte> exportedPrivateKey)
+        : this(new BigInteger(exportedPrivateKey, isUnsigned: true, isBigEndian: true)) { }
+
+    private DiffieHellman(BigInteger exponent)
     {
-        privateExponent = GeneratePrivateExponent();
+        if (exponent < 2 || exponent >= SubgroupOrder)
+            throw new ArgumentOutOfRangeException(nameof(exponent));
+        privateExponent = exponent;
 
         BigInteger publicValue = HelperFuncs.ModPow(Generator, privateExponent, Modulus);
         PublicKey = EncodeElement(publicValue);
     }
+
+    public byte[] ExportPrivateKey() => EncodeElement(privateExponent);
 
     public byte[] ComputeSharedSecret(ReadOnlySpan<byte> peerPublicKey)
     {

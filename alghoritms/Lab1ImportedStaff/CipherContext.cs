@@ -10,6 +10,7 @@ public class CipherContext
     private readonly PaddingScheme paddingScheme;
     private readonly byte[]? initializationVector;
     private readonly object[]? additionalParameters;
+    private readonly int? zeroPlainLength;
 
     public CipherContext(IBlockCipher cipher, byte[] key, EncryptionMode encryptionMode, PaddingScheme paddingScheme, byte[]? initializationVector = null, params object[] additionalParameters)
     {
@@ -24,6 +25,15 @@ public class CipherContext
         this.cipher.SetKey(key);
     }
 
+    public CipherContext(IBlockCipher cipher, byte[] key, EncryptionMode encryptionMode,
+        PaddingScheme paddingScheme, int zeroPlainLength, byte[]? initializationVector,
+        params object[] additionalParameters)
+        : this(cipher, key, encryptionMode, paddingScheme, initializationVector, additionalParameters)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(zeroPlainLength);
+        this.zeroPlainLength = zeroPlainLength;
+    }
+
     private byte[] ApplyPadding(byte[] data)
     {
         if (data == null) throw new ArgumentNullException("Ошибка ApplyPadding: пустая data.");
@@ -32,6 +42,16 @@ public class CipherContext
 
         if (paddingScheme == PaddingScheme.Zeros)
         {
+            if (zeroPlainLength is int originalLength)
+            {
+                if (originalLength != data.Length)
+                    throw new ArgumentException("Длина входа отличается от указанной длины фрагмента.", nameof(data));
+                int extra = data.Length == 0 ? blockSize : (blockSize - data.Length % blockSize) % blockSize;
+                byte[] result = new byte[checked(data.Length + extra)];
+                data.CopyTo(result, 0);
+                return result;
+            }
+
             int combinedLength = data.Length + 1;
 
             int zeroCount = (blockSize - combinedLength % blockSize) % blockSize;
@@ -92,6 +112,14 @@ public class CipherContext
         {
             case PaddingScheme.Zeros:
             {
+                if (zeroPlainLength is int originalLength)
+                {
+                    if (originalLength > data.Length || data.Length - originalLength > blockSize ||
+                        data.AsSpan(originalLength).ContainsAnyExcept((byte)0))
+                        throw new FormatException("Некорректная нулевая набивка.");
+                    return data.AsSpan(0, originalLength).ToArray();
+                }
+
                 int finalBlockStart = data.Length - blockSize;
                 int markerIndex = data.Length - 1;
 
@@ -847,7 +875,6 @@ public class CipherContext
         await output.FlushAsync();
     }
 
-    // Для чтения piece by piece...
 
     private sealed class FileState
     {
@@ -986,10 +1013,3 @@ public class CipherContext
         }
     }
 }
-
-// Plan
-// V Сохранить шифр, ключ и настройки режима.
-// V Добавить дополнение данных.
-// V Реализовать режимы по одному.
-// V Добавить асинхронные методы для массивов и файлов.
-// V Распараллелить обработку там, где режим это позволяет.
