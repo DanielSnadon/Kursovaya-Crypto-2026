@@ -29,4 +29,18 @@
 - Lab4ImportedStaff/DiffieHellman.cs -- реализация протокола Диффи-Хеллмана
 - Lab4ImportedStaff/HelperFuncs.cs -- вспомогательные функции
 
+## Сервер
+
+- CryptoChat.Server/Program.cs -- запуск HTTP API, аутентификация, контакты, комнаты и доставка пакетов
+- CryptoChat.Server/ChatState.cs -- аккаунты, контактные запросы и состояние комнат
+- CryptoChat.Server/ChatBroker.cs -- публикация, получение и подтверждение доставки фрагментов RabbitMQ
+
 ## Веб-приложение
+
+- CryptoChat.Client/Program.cs -- локальный HTTP API и запуск веб-интерфейса
+- CryptoChat.Client/ChatClient.cs -- сеанс пользователя, комнаты, фрагментация, прогресс и отмена
+- CryptoChat.Client/ChatRelay.cs -- HTTP-запросы от локального клиента к серверу
+- CryptoChat.Client/MessageCrypto.cs -- ключи фрагментов, шифрование, HMAC и дешифрование
+- CryptoChat.Client/ClientStore.cs -- история и закрытые числа Диффи–Хеллмана в SQLite
+- CryptoChat.Client/wwwroot/ -- страница, стили и браузерные действия
+- compose.yaml -- локальный запуск RabbitMQ
