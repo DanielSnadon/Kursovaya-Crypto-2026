@@ -26,9 +26,6 @@ Chat__Profile=bob Chat__ListenUrl=http://127.0.0.1:6771 dotnet run --project Cry
 <br>
 <br>
 
-### Работа работается...
-![cat](media/workenCat.gif)
-
 #### [Список файлов курсовой работы и их предназначение](fileInfo.md)
 
 - - -
