@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using CryptoChat;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
 using ConnectionFactory = RabbitMQ.Client.ConnectionFactory;
 
 const string scheme = "ChatBearer";
@@ -10,7 +11,6 @@ builder.Services.AddAuthentication(scheme).AddBearerToken(scheme);
 builder.Services.AddAuthorization();
 
 var app = builder.Build();
-var state = new ChatState();
 var hasher = new PasswordHasher<string>();
 var factory = new ConnectionFactory
 {
@@ -18,6 +18,11 @@ var factory = new ConnectionFactory
 };
 await using var connection = await factory.CreateConnectionAsync();
 var broker = new ChatBroker(connection);
+string dataFile = app.Configuration["Chat:ServerDataFile"] ??
+    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CryptoChat", "Server", "server.db");
+using var state = new ChatState(dataFile);
+app.Logger.LogInformation("CryptoChat: серверная база данных {Path}", Path.GetFullPath(dataFile));
 
 app.Use(async (context, next) =>
 {
@@ -26,6 +31,12 @@ app.Use(async (context, next) =>
     {
         context.Response.StatusCode = error.Status;
         await context.Response.WriteAsJsonAsync(new { error = error.Message });
+    }
+    catch (SqliteException error) when (!context.Response.HasStarted)
+    {
+        app.Logger.LogError(error, "Ошибка серверной базы данных.");
+        context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        await context.Response.WriteAsJsonAsync(new { error = "Серверная база данных недоступна." });
     }
 });
 app.UseAuthentication();
@@ -51,11 +62,23 @@ app.MapPost("/auth/login", (Credentials request) =>
         hasher.VerifyHashedPassword(found.Login, found.Hash, request.Password) == PasswordVerificationResult.Failed)
         return Results.Unauthorized();
 
-    var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, found.Login)], scheme);
+    var identity = new ClaimsIdentity([
+        new Claim(ClaimTypes.NameIdentifier, found.Login),
+        new Claim(ClaimTypes.Sid, found.Id)
+    ], scheme);
     return Results.SignIn(new ClaimsPrincipal(identity), authenticationScheme: scheme);
 });
 
 var api = app.MapGroup("").RequireAuthorization();
+api.AddEndpointFilter(async (context, next) =>
+{
+    var user = context.HttpContext.User;
+    string? login = user.FindFirstValue(ClaimTypes.NameIdentifier);
+    if (login is null || state.Account(login) is not { } account || account.Login != login ||
+        account.Id != user.FindFirstValue(ClaimTypes.Sid))
+        return Results.Unauthorized();
+    return await next(context);
+});
 api.MapGet("/auth/me", (ClaimsPrincipal user) => new UserName(Login(user)));
 api.MapGet("/contacts", (ClaimsPrincipal user) => state.Contacts(Login(user)));
 api.MapPost("/contacts", (ClaimsPrincipal user, UserName peer) =>
