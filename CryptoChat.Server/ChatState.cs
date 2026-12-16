@@ -276,6 +276,34 @@ internal sealed class ChatState : IDisposable
         }
     }
 
+    public void CheckDelivery(Guid room, string sender, Guid message)
+    {
+        switch (DeliveryStatus(room, sender, message))
+        {
+            case DeliveryStates.Undelivered:
+                throw new ChatError(410, "Передача отменена получателем.");
+            case DeliveryStates.Error:
+                throw new ChatError(422, "Получатель не смог обработать сообщение.");
+            case DeliveryStates.Delivered:
+                throw new ChatError(409, "Сообщение уже доставлено.");
+        }
+    }
+
+    public bool CanDiscardFragment(Guid room, string sender, EncryptedFragment fragment) =>
+        fragment.Count > 0 &&
+        DeliveryStatus(room, sender, fragment.MessageId) is DeliveryStates.Undelivered or DeliveryStates.Error;
+
+    private string? DeliveryStatus(Guid room, string sender, Guid message)
+    {
+        lock (sync)
+        {
+            using var query = Command(
+                "SELECT status FROM deliveries WHERE room = $room AND sender = $sender AND message = $message",
+                ("$room", room.ToString()), ("$sender", sender), ("$message", message.ToString()));
+            return query.ExecuteScalar() as string;
+        }
+    }
+
     public void TrackDelivery(Guid room, string sender, EncryptedFragment fragment)
     {
         lock (sync)
@@ -287,8 +315,9 @@ internal sealed class ChatState : IDisposable
                     """, ("$room", room.ToString()), ("$sender", sender), ("$message", fragment.MessageId.ToString()));
             else
                 Execute("""
-                    UPDATE deliveries SET status = 'undelivered'
-                    WHERE room = $room AND sender = $sender AND message = $message AND status = 'pending'
+                    INSERT INTO deliveries(room, sender, message, status) VALUES ($room, $sender, $message, 'undelivered')
+                    ON CONFLICT(room, sender, message) DO UPDATE SET status = 'undelivered'
+                    WHERE deliveries.status = 'pending'
                     """, ("$room", room.ToString()), ("$sender", sender), ("$message", fragment.MessageId.ToString()));
         }
     }

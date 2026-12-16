@@ -16,10 +16,15 @@ let selected = null;
 let rooms = [];
 let paused = false;
 let refreshing = false;
-let sending = false;
+let sendRequest = null;
+let activeSend = null;
+let cancellingSend = false;
+let progressReady = false;
+let changingReceive = false;
 let sendLimits;
 let receiving = false;
 let receiveController = null;
+let receiveError = '';
 let historyGeneration = 0;
 let messageSignature = '';
 let previewRequests = new AbortController();
@@ -67,7 +72,10 @@ function setLogin(value) {
     selected = null;
     rooms = [];
     paused = false;
+    activeSend = null;
+    progressReady = false;
     messageSignature = '';
+    receiveError = '';
     historyGeneration++;
     receiveController?.abort();
     clearPreviews();
@@ -110,9 +118,15 @@ function renderRoom() {
     byId('disconnect-both').disabled = room.closed || !(room.aliceOnline || room.bobOnline);
     byId('close-room').disabled = room.closed;
     updateSendForm();
-    byId('cancel-send').disabled = !sending;
-    byId('pause-receive').disabled = room.closed || !ownConnection(room);
-    byId('pause-receive').textContent = paused ? 'Возобновить приём' : 'Отменить приём';
+    byId('cancel-send').disabled = cancellingSend || (!sendRequest && !activeSend);
+    renderReceiveControls(room);
+}
+
+function renderReceiveControls(room) {
+    const disabled = changingReceive || room.closed || !ownConnection(room);
+    byId('cancel-receive').disabled = disabled;
+    byId('pause-receive').disabled = disabled;
+    byId('pause-receive').textContent = paused ? 'Возобновить приём' : 'Приостановить приём';
 }
 
 function renderContacts(contacts) {
@@ -166,7 +180,7 @@ async function refresh() {
             return item;
         }));
         renderRoom();
-        if (restoredRoom) await loadHistory();
+        if (restoredRoom) await Promise.all([loadHistory(), loadProgress()]);
     } finally { refreshing = false; }
 }
 
@@ -181,7 +195,7 @@ async function selectRoom(id) {
         byId('messages').replaceChildren();
     }
     renderRoom();
-    await loadHistory();
+    await Promise.all([loadHistory(), loadProgress()]);
     await refresh();
 }
 
@@ -285,15 +299,22 @@ function imagePreview(roomId, entry) {
 
 async function receive() {
     const room = currentRoom();
-    if (!login || !room || !ownConnection(room) || room.closed || paused || receiving) return;
+    if (!login || !room || !ownConnection(room) || room.closed || paused || changingReceive || receiving) return;
     receiving = true;
     receiveController = new AbortController();
     try {
         const result = await api(roomPath(room.id) + '/receive', 'POST', undefined, { signal: receiveController.signal });
+        if (selected === room.id && result.hasFragment && receiveError) {
+            if (byId('notice').textContent === receiveError) notice();
+            receiveError = '';
+        }
         if (result.changed && selected === room.id) await loadHistory();
         if (result.hasFragment && selected === room.id) setTimeout(receive, 0);
     } catch (error) {
-        if (error.name !== 'AbortError') notice(error.message, true);
+        if (error.name !== 'AbortError' && selected === room.id) {
+            receiveError = error.message;
+            notice(receiveError, true);
+        }
     } finally {
         receiveController = null;
         receiving = false;
@@ -358,15 +379,22 @@ byId('close-room').addEventListener('click', action(async () => {
     await api(roomPath(), 'DELETE');
     await refresh();
 }));
-byId('pause-receive').addEventListener('click', action(async () => {
-    const wasPaused = paused;
-    paused = !paused;
-    if (!wasPaused) {
-        await api(roomPath() + '/receive/cancel', 'POST');
-        receiveController?.abort();
+async function changeReceive(actionName) {
+    const room = currentRoom();
+    if (!room || changingReceive) return;
+
+    changingReceive = true;
+    renderReceiveControls(room);
+    try {
+        await api(roomPath(room.id) + '/receive/' + actionName, 'POST');
+    } finally {
+        changingReceive = false;
+        await loadProgress();
     }
-    renderRoom();
-}));
+}
+
+byId('cancel-receive').addEventListener('click', action(() => changeReceive('cancel')));
+byId('pause-receive').addEventListener('click', action(() => changeReceive(paused ? 'resume' : 'pause')));
 function updateSendForm() {
     if (!sendLimits) return false;
 
@@ -380,7 +408,8 @@ function updateSendForm() {
     const label = `${length.toLocaleString('ru-RU')} / ${maxLength.toLocaleString('ru-RU')} символов`;
     counter.textContent = tooLong ? label + ' — превышен лимит' : label;
     textInput.setAttribute('aria-invalid', String(tooLong));
-    byId('send-message').disabled = sending || !currentRoom()?.ready || tooLong;
+    byId('send-message').disabled = !progressReady || cancellingSend ||
+        Boolean(sendRequest || activeSend) || !currentRoom()?.ready || tooLong;
 
     return !tooLong;
 }
@@ -396,13 +425,27 @@ function checkFileSize(fileInput) {
 
 byId('send').elements.text.addEventListener('input', updateSendForm);
 byId('send').elements.file.addEventListener('change', event => checkFileSize(event.currentTarget));
-byId('cancel-send').addEventListener('click', action(() => api('/send/cancel', 'POST')));
+byId('cancel-send').addEventListener('click', action(async () => {
+    const transfer = sendRequest?.id ?? activeSend;
+    if (!transfer || cancellingSend) return;
+
+    cancellingSend = true;
+    renderRoom();
+    try {
+        sendRequest?.controller.abort();
+        await api('/send/cancel?transfer=' + transfer, 'POST');
+        await loadProgress();
+    } finally {
+        cancellingSend = false;
+        renderRoom();
+    }
+}));
 byId('send').addEventListener('submit', action(async event => {
     const form = event.currentTarget;
     const file = form.elements.file.files[0];
     const text = form.elements.text.value;
     if (!file && !text.trim()) { notice('Введи сообщение или выбери файл.'); return; }
-    if (sending) return;
+    if (!progressReady || cancellingSend || sendRequest || activeSend) return;
     if (!checkFileSize(form.elements.file)) return;
     if (!updateSendForm()) {
         notice('Сократи текст до 65 536 символов.', true);
@@ -410,20 +453,27 @@ byId('send').addEventListener('submit', action(async event => {
     }
 
     const id = selected;
-    sending = true;
+    const request = { id: crypto.randomUUID(), controller: new AbortController() };
+    sendRequest = request;
     notice();
     renderRoom();
     const caption = file ? new TextEncoder().encode(text) : null;
     try {
+        const headers = { 'X-Chat-Transfer': request.id, 'Content-Type': 'text/plain; charset=utf-8' };
+        if (file) {
+            headers['X-Chat-Kind'] = 'file';
+            headers['X-Chat-Name'] = encodeURIComponent(file.name);
+            headers['X-Chat-Caption-Length'] = String(caption.byteLength);
+            headers['Content-Type'] = file.type || 'application/octet-stream';
+        }
         await api(roomPath(id) + '/send', 'POST', file ? new Blob([caption, file]) : text, {
-            raw: true,
-            headers: file ? { 'X-Chat-Kind': 'file', 'X-Chat-Name': encodeURIComponent(file.name),
-                'X-Chat-Caption-Length': String(caption.byteLength),
-                'Content-Type': file.type || 'application/octet-stream' } : { 'Content-Type': 'text/plain; charset=utf-8' }
+            raw: true, headers, signal: request.controller.signal
         });
         form.reset();
+    } catch (error) {
+        if (error.name !== 'AbortError') throw error;
     } finally {
-        sending = false;
+        sendRequest = null;
         renderRoom();
         if (id === selected) await loadHistory().catch(() => {});
     }
@@ -434,14 +484,23 @@ setInterval(() => {
     if (selected) loadHistory().catch(error => notice(error.message, true));
 }, 2300);
 setInterval(() => receive().catch(error => notice(error.message, true)), 150);
-setInterval(async () => {
-    if (!login || !selected) return;
-    try {
-        const progress = await api('/progress');
-        renderProgress('send', progress.send);
-        renderProgress('receive', progress.receive);
-    } catch (error) { notice(error.message, true); }
-}, 350);
+async function loadProgress() {
+    const room = currentRoom();
+    if (!login || !room) return;
+
+    const progress = await api('/progress?room=' + room.id);
+    if (selected !== room.id) return;
+    activeSend = progress.activeSend;
+    progressReady = true;
+    if (!changingReceive) paused = progress.paused;
+    renderProgress('send', progress.send);
+    renderProgress('receive', progress.receive);
+    updateSendForm();
+    byId('cancel-send').disabled = cancellingSend || (!sendRequest && !activeSend);
+    renderReceiveControls(room);
+}
+
+setInterval(() => loadProgress().catch(error => notice(error.message, true)), 350);
 api('/session').then(session => {
     sendLimits = session;
     byId('attachment-limit').textContent = 'До 8 ГиБ на файл';

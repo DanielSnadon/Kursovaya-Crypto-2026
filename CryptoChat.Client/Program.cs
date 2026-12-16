@@ -15,7 +15,7 @@ using var http = new HttpClient
     BaseAddress = new Uri(app.Configuration["Chat:ServerUrl"] ?? "http://127.0.0.1:6767"),
     Timeout = TimeSpan.FromSeconds(35)
 };
-var client = new ChatClient(new ChatRelay(http), new ClientStore(dataFile));
+var client = new ChatClient(new ChatRelay(http), new ClientStore(dataFile), app.Lifetime.ApplicationStopping);
 app.Lifetime.ApplicationStarted.Register(() =>
     app.Logger.LogInformation("CryptoChat: потоковое хранение вложений включено."));
 
@@ -129,15 +129,17 @@ local.MapPost("/rooms/{room:guid}/send", async (Guid room, HttpContext context) 
     if (!file && context.Request.ContentLength > ChatClient.MaxTextBytes)
         throw new ClientError(413, ChatClient.TextTooLong);
 
+    Guid transferId = Guid.TryParse(context.Request.Headers["X-Chat-Transfer"].ToString(), out var id)
+        ? id : Guid.NewGuid();
     await client.SendAsync(room, file ? "file" : "text", name, mime,
-        context.Request.Body, captionLength, context.RequestAborted);
+        context.Request.BodyReader, captionLength, transferId, context.RequestAborted);
     return Results.NoContent();
 });
 local.MapPost("/rooms/{room:guid}/receive", (Guid room, CancellationToken token) =>
     client.ReceiveAsync(room, token));
-local.MapPost("/send/cancel", () =>
+local.MapPost("/send/cancel", (Guid? transfer) =>
 {
-    client.CancelSend();
+    client.CancelSend(transfer);
     return Results.NoContent();
 });
 local.MapPost("/rooms/{room:guid}/receive/cancel", async (Guid room) =>
@@ -145,7 +147,23 @@ local.MapPost("/rooms/{room:guid}/receive/cancel", async (Guid room) =>
     await client.CancelReceiveAsync(room);
     return Results.NoContent();
 });
-local.MapGet("/progress", () => new { send = client.SendProgress, receive = client.ReceiveProgress });
+local.MapPost("/rooms/{room:guid}/receive/pause", (Guid room) =>
+{
+    client.PauseReceive(room);
+    return Results.NoContent();
+});
+local.MapPost("/rooms/{room:guid}/receive/resume", async (Guid room) =>
+{
+    await client.ResumeReceiveAsync(room);
+    return Results.NoContent();
+});
+local.MapGet("/progress", (Guid? room) => new
+{
+    send = client.SendProgress,
+    receive = client.ReceiveProgress,
+    activeSend = client.ActiveSend,
+    paused = room is Guid roomId && client.IsReceivePaused(roomId)
+});
 
 local.MapGet("/rooms/{room:guid}/history", (Guid room, CancellationToken token) =>
     client.HistoryAsync(room, token));

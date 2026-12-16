@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CryptoChat</title>
   <link rel="stylesheet" href="/chat.css">
-  <script type="module" src="/chat.js?v=4"></script>
+  <script type="module" src="/chat.js?v=5"></script>
 </head>
 <body>
   <header>
@@ -81,7 +81,8 @@
         <div>
           <label for="receive-progress">Приём <output id="receive-stage"></output></label>
           <progress id="receive-progress" max="1" value="0"></progress>
-          <button id="pause-receive" type="button">Отменить приём</button>
+          <button id="cancel-receive" type="button">Отменить приём</button>
+          <button id="pause-receive" type="button">Приостановить приём</button>
         </div>
       </div>
     </section>

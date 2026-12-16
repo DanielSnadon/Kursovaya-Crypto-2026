@@ -7,6 +7,7 @@ internal sealed class ChatBroker(IConnection connection)
 {
     private readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> roomLocks = new();
+    private readonly ConcurrentDictionary<(Guid Room, string Recipient), PendingDelivery> pending = new();
 
     public SemaphoreSlim RoomLock(Guid id) => roomLocks.GetOrAdd(id, _ => new(1, 1));
 
@@ -21,24 +22,69 @@ internal sealed class ChatBroker(IConnection connection)
             body: JsonSerializer.SerializeToUtf8Bytes(fragment, json), cancellationToken: token);
     }
 
-    public async Task DeliverAsync(RoomInfo room, string recipient, HttpContext context)
+    public async Task<FragmentDelivery?> ReceiveAsync(RoomInfo room, string recipient,
+        Func<EncryptedFragment, bool> canDiscard, CancellationToken token)
     {
-        var token = context.RequestAborted;
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: token);
-        string queue = await DeclareAsync(channel, room, recipient, token);
-        var delivery = await channel.BasicGetAsync(queue, autoAck: false, cancellationToken: token);
-        if (delivery is null)
+        var key = (room.Id, recipient);
+        if (pending.TryGetValue(key, out var previous))
         {
-            context.Response.StatusCode = StatusCodes.Status204NoContent;
-            return;
+            if (previous.Channel.IsOpen && !canDiscard(previous.Delivery.Fragment))
+                return previous.Delivery;
+
+            await ConfirmAsync(room.Id, recipient, previous.Delivery.Receipt);
         }
 
-        context.Response.Headers.CacheControl = "no-store";
-        context.Response.ContentType = "application/json";
-        context.Response.ContentLength = delivery.Body.Length;
-        await context.Response.Body.WriteAsync(delivery.Body, token);
-        await context.Response.CompleteAsync();
-        await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
+        var channel = await connection.CreateChannelAsync(cancellationToken: token);
+        bool reserved = false;
+        try
+        {
+            string queue = await DeclareAsync(channel, room, recipient, token);
+            const int MaxDiscardPerRequest = 32;
+            for (int skipped = 0; skipped < MaxDiscardPerRequest; skipped++)
+            {
+                var message = await channel.BasicGetAsync(queue, autoAck: false, cancellationToken: token);
+                if (message is null)
+                    return null;
+
+                var fragment = JsonSerializer.Deserialize<EncryptedFragment>(message.Body.Span, json)
+                    ?? throw new InvalidDataException("Пустой фрагмент в очереди.");
+                if (canDiscard(fragment))
+                {
+                    await channel.BasicAckAsync(message.DeliveryTag, multiple: false);
+                    continue;
+                }
+
+                var delivery = new FragmentDelivery(Guid.NewGuid(), fragment);
+                pending[key] = new PendingDelivery(channel, message.DeliveryTag, delivery);
+                reserved = true;
+                return delivery;
+            }
+
+            return null;
+        }
+        finally
+        {
+            if (!reserved)
+                await channel.DisposeAsync();
+        }
+    }
+
+    public async Task ConfirmAsync(Guid room, string recipient, Guid receipt)
+    {
+        var key = (room, recipient);
+        if (!pending.TryGetValue(key, out var previous) || previous.Delivery.Receipt != receipt)
+            return;
+
+        try
+        {
+            if (previous.Channel.IsOpen)
+                await previous.Channel.BasicAckAsync(previous.Tag, multiple: false);
+        }
+        finally
+        {
+            pending.TryRemove(key, out _);
+            await previous.Channel.DisposeAsync();
+        }
     }
 
     public async Task DeleteAsync(RoomInfo room, CancellationToken token)
@@ -46,10 +92,14 @@ internal sealed class ChatBroker(IConnection connection)
         await using var channel = await connection.CreateChannelAsync(cancellationToken: token);
         foreach (string recipient in new[] { room.Alice, room.Bob })
         {
+            if (pending.TryRemove((room.Id, recipient), out var previous))
+                await previous.Channel.DisposeAsync();
             string queue = await DeclareAsync(channel, room, recipient, token);
             await channel.QueueDeleteAsync(queue, ifUnused: false, ifEmpty: false, cancellationToken: token);
         }
     }
+
+    private sealed record PendingDelivery(IChannel Channel, ulong Tag, FragmentDelivery Delivery);
 
     private static async Task<string> DeclareAsync(IChannel channel, RoomInfo room, string recipient,
         CancellationToken token)

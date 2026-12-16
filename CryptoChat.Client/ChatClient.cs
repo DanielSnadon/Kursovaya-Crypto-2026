@@ -1,9 +1,11 @@
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using CryptoChat;
 
-internal sealed class ChatClient(ChatRelay relay, ClientStore store)
+internal sealed class ChatClient(ChatRelay relay, ClientStore store, CancellationToken stopping)
 {
     public const int MaxTextCharacters = 65_536;
     public const int MaxTextBytes = MaxTextCharacters * 4;
@@ -15,18 +17,18 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
     private readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim sending = new(1, 1);
     private readonly SemaphoreSlim receiving = new(1, 1);
-    private readonly object receiveSync = new();
+    private readonly ConcurrentDictionary<(string Login, Guid Room), byte> paused = new();
     private readonly Dictionary<(string Login, Guid Room, Guid Message), PendingMessage> pending = new();
     private readonly Dictionary<(string Login, Guid Room, Guid Message), PendingAttachment> attachments = new();
     private readonly HashSet<(string Login, Guid Room, Guid Message)> discarded = new();
     private readonly ConcurrentDictionary<(string Login, Guid Room), MessageCrypto> crypto = new();
     private Session? session;
     private HostedTransfer? outgoing;
-    private CancellationTokenSource? receiveCancellation;
     private TransferProgress sent = new("Ожидание", 0, 0);
     private TransferProgress received = new("Ожидание", 0, 0);
 
     public string? Login => Volatile.Read(ref session)?.Login;
+    public Guid? ActiveSend => Volatile.Read(ref outgoing)?.Id;
     public TransferProgress SendProgress => Volatile.Read(ref sent);
     public TransferProgress ReceiveProgress => Volatile.Read(ref received);
     public ClientStore Store => store;
@@ -49,7 +51,6 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
     {
         var current = Interlocked.Exchange(ref session, null);
         CancelSend();
-        CancelReceiveRequest();
         await sending.WaitAsync();
         try
         {
@@ -60,6 +61,7 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 foreach (var file in attachments.Values) DeleteTemporary(file.Path);
                 attachments.Clear();
                 discarded.Clear();
+                paused.Clear();
                 crypto.Clear();
                 Volatile.Write(ref sent, new("Ожидание", 0, 0));
                 Volatile.Write(ref received, new("Ожидание", 0, 0));
@@ -118,18 +120,21 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
     }
 
     public async Task SendAsync(Guid roomId, string kind, string name, string mime,
-        Stream body, int captionLength, CancellationToken requestToken)
+        PipeReader body, int captionLength, Guid transferId, CancellationToken requestToken)
     {
         var current = Current();
         if (!await sending.WaitAsync(0, requestToken)) throw new ClientError(409, "Отправка уже выполняется.");
-        using var transfer = new HostedTransfer(requestToken);
+        using var transfer = new HostedTransfer(transferId, stopping);
         Volatile.Write(ref outgoing, transfer);
         var token = transfer.Token;
+        using var upload = CancellationTokenSource.CreateLinkedTokenSource(token, requestToken);
+        var uploadToken = upload.Token;
         Guid id = Guid.NewGuid();
         MessageCrypto? cipher = null;
         bool attachment = kind == "file";
         string? temporary = null;
         bool saved = false;
+        bool inputRead = false;
         bool startedPublishing = false;
         int published = 0;
         int count = 0;
@@ -140,13 +145,13 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
             if (captionLength > 0)
             {
                 var captionBytes = new byte[captionLength];
-                try
+                int offset = 0;
+                while (offset < captionBytes.Length)
                 {
-                    await body.ReadExactlyAsync(captionBytes, token);
-                }
-                catch (EndOfStreamException)
-                {
-                    throw new ClientError(400, "Тело запроса короче указанной длины подписи.");
+                    int read = await ReadUploadAsync(body, captionBytes.AsMemory(offset), uploadToken);
+                    if (read == 0)
+                        throw new ClientError(400, "Тело запроса короче указанной длины подписи.");
+                    offset += read;
                 }
                 caption = DecodeText(captionBytes);
             }
@@ -159,8 +164,10 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
                     FileShare.None, 65536, useAsync: true))
                 {
-                    length = await CopyWithLimitAsync(body, file, EncryptedFragment.MaxAttachmentBytes, FileTooLarge, token);
+                    length = await CopyWithLimitAsync(body, file, EncryptedFragment.MaxAttachmentBytes, FileTooLarge, uploadToken);
                 }
+                inputRead = true;
+                Volatile.Write(ref sent, new("Подготовка к отправке", 0, 0));
 
                 var header = new AttachmentHeader(name, mime, caption, length);
                 initial = JsonSerializer.SerializeToUtf8Bytes(header, json);
@@ -174,7 +181,9 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
             else
             {
                 using var input = new MemoryStream();
-                await CopyWithLimitAsync(body, input, MaxTextBytes, TextTooLong, token);
+                await CopyWithLimitAsync(body, input, MaxTextBytes, TextTooLong, uploadToken);
+                inputRead = true;
+                Volatile.Write(ref sent, new("Подготовка к отправке", 0, 0));
                 byte[] textBytes = input.ToArray();
                 DecodeText(textBytes);
                 var content = new ChatContent(kind, name, mime, textBytes);
@@ -236,20 +245,27 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         }
         catch (Exception ex)
         {
+            bool stoppedByPeer = ex is ClientError { Status: 410 };
+            bool uploadInterrupted = !inputRead && (requestToken.IsCancellationRequested ||
+                ex is BadHttpRequestException { StatusCode: 400 });
+            bool cancelled = stoppedByPeer || uploadInterrupted ||
+                ex is OperationCanceledException && token.IsCancellationRequested;
             if (saved)
                 store.SetDelivery(current.Login, roomId, id, true,
-                    ex is OperationCanceledException && token.IsCancellationRequested
-                        ? DeliveryStates.Undelivered : DeliveryStates.Error);
-            Volatile.Write(ref sent, new(ex is OperationCanceledException ? "Отменено" : "Ошибка отправки", 0, 0));
-            if (startedPublishing && published < count && cipher is not null)
+                    cancelled ? DeliveryStates.Undelivered : DeliveryStates.Error);
+            string stage = stoppedByPeer ? "Отменено получателем"
+                : uploadInterrupted ? "Загрузка прервана"
+                : cancelled ? "Отменено" : "Ошибка отправки";
+            Volatile.Write(ref sent, new(stage, 0, 0));
+            if (!stoppedByPeer && startedPublishing && published < count && cipher is not null)
                 await TryAbortAsync(current, roomId, id, cipher, attachment);
             throw;
         }
         finally
         {
+            if (temporary is not null) DeleteTemporary(temporary);
             Volatile.Write(ref outgoing, null);
             sending.Release();
-            if (temporary is not null) DeleteTemporary(temporary);
         }
 
         async Task PublishAsync(EncryptedFragment part)
@@ -257,13 +273,14 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
             token.ThrowIfCancellationRequested();
             startedPublishing = true;
             Volatile.Write(ref sent, new("Передача", published, count));
+            var publishToken = part.Index == count - 1 ? stopping : token;
             await relay.RequestAsync<object>(HttpMethod.Post, $"/rooms/{roomId}/messages", current.Token,
-                part, token);
+                part, publishToken);
             Volatile.Write(ref sent, new("Передача", ++published, count));
         }
     }
 
-    private static async Task<long> CopyWithLimitAsync(Stream source, Stream destination, long maxBytes,
+    private static async Task<long> CopyWithLimitAsync(PipeReader source, Stream destination, long maxBytes,
         string errorMessage, CancellationToken token)
     {
         var buffer = new byte[64 * 1024];
@@ -271,7 +288,7 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         while (true)
         {
             int bytesToRead = (int)Math.Min(buffer.Length, maxBytes - bytesCopied + 1);
-            int bytesRead = await source.ReadAsync(buffer.AsMemory(0, bytesToRead), token);
+            int bytesRead = await ReadUploadAsync(source, buffer.AsMemory(0, bytesToRead), token);
             if (bytesRead == 0)
                 return bytesCopied;
             if (bytesRead > maxBytes - bytesCopied)
@@ -279,6 +296,41 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
 
             await destination.WriteAsync(buffer.AsMemory(0, bytesRead), token);
             bytesCopied += bytesRead;
+        }
+    }
+
+    private static async ValueTask<int> ReadUploadAsync(PipeReader source, Memory<byte> destination,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var cancellation = token.UnsafeRegister(static state =>
+        {
+            try { ((PipeReader)state!).CancelPendingRead(); }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
+        }, source);
+
+        while (true)
+        {
+            var result = await source.ReadAsync();
+            var buffer = result.Buffer;
+            var consumed = buffer.Start;
+            try
+            {
+                if (result.IsCanceled)
+                    throw new OperationCanceledException(token);
+                token.ThrowIfCancellationRequested();
+
+                int bytesRead = (int)Math.Min(buffer.Length, destination.Length);
+                if (bytesRead > 0)
+                {
+                    buffer.Slice(0, bytesRead).CopyTo(destination.Span);
+                    consumed = buffer.GetPosition(bytesRead);
+                    return bytesRead;
+                }
+                if (result.IsCompleted)
+                    return 0;
+            }
+            finally { source.AdvanceTo(consumed); }
         }
     }
 
@@ -304,92 +356,128 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         return text;
     }
 
+    public bool IsReceivePaused(Guid room) =>
+        Login is string login && paused.ContainsKey((login, room));
+
     public async Task<ReceiveResult> ReceiveAsync(Guid roomId, CancellationToken requestToken)
     {
         var current = Current();
-        if (!await receiving.WaitAsync(0, requestToken)) return new(false, false);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(requestToken);
-        lock (receiveSync) receiveCancellation = linked;
-        var token = linked.Token;
-        (string Login, Guid Room, Guid Message)? processing = null;
+        if (!await receiving.WaitAsync(0, requestToken))
+            return new(false, false);
+
         try
         {
-            var room = await RoomAsync(current, roomId, token);
+            if (paused.ContainsKey((current.Login, roomId)))
+                return new(false, false);
+
+            var room = await RoomAsync(current, roomId, stopping);
             foreach (Guid messageId in store.PendingReceipts(current.Login, roomId))
                 await ReportDeliveryAsync(current, roomId, messageId, DeliveryStates.Delivered);
-            if (room.Closed || !room.IsOnline(current.Login)) return new(false, false);
-            var part = await relay.RequestAsync<EncryptedFragment>(HttpMethod.Post, $"/rooms/{roomId}/messages/receive",
-                current.Token, null, token);
-            if (part is null) return new(false, false);
+            if (room.Closed || !room.IsOnline(current.Login))
+                return new(false, false);
 
-            var key = (current.Login, roomId, part.MessageId);
-            processing = key;
-            if (discarded.Contains(key) || store.Received(current.Login, roomId, part.MessageId)) return new(false, true);
-
-            var cipher = Crypto(current, room);
-            cipher.Verify(part);
-            if (part.Count == 0)
+            FragmentDelivery? delivery;
+            using (var request = CancellationTokenSource.CreateLinkedTokenSource(stopping))
             {
+                request.CancelAfter(TimeSpan.FromSeconds(35));
+                delivery = await relay.RequestAsync<FragmentDelivery>(HttpMethod.Post,
+                    $"/rooms/{roomId}/messages/receive", current.Token, null, request.Token);
+            }
+            if (delivery is null)
+                return new(false, false);
+
+            ReceiveResult result;
+            try
+            {
+                result = await ProcessFragmentAsync(current, room, delivery.Fragment, stopping);
+            }
+            catch (Exception ex) when (ex is ClientError or JsonException or FormatException or IOException
+                or Microsoft.Data.Sqlite.SqliteException)
+            {
+                var key = (current.Login, roomId, delivery.Fragment.MessageId);
                 Abandon(key);
-                await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Undelivered);
-                Volatile.Write(ref received, new("Отправитель отменил передачу", 0, 0));
-                return new(false, true);
+                await ReportDeliveryAsync(current, roomId, key.MessageId, DeliveryStates.Error);
+                Volatile.Write(ref received, new("Ошибка получения", 0, 0));
+                await ConfirmFragmentAsync(current, roomId, delivery.Receipt);
+                throw;
             }
 
-            if (part.Attachment)
-            {
-                bool completed = await ReceiveAttachmentAsync(key, part, cipher, token);
-                if (completed) await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Delivered);
-                return new(completed, true);
-            }
-
-            if (!pending.TryGetValue(key, out var assembly))
-                pending[key] = assembly = new PendingMessage(part.Count);
-            if (part.Count != assembly.Count || part.Index < 0 || part.Index >= assembly.Count)
-                throw new ClientError(422, "Фрагменты сообщения несовместимы.");
-            assembly.Parts.TryAdd(part.Index, part);
-            Volatile.Write(ref received, new("Получение", assembly.Parts.Count, assembly.Count));
-            if (assembly.Parts.Count != assembly.Count) return new(false, true);
-
-            var chunks = new byte[assembly.Count][];
-            int decoded = 0;
-            Volatile.Write(ref received, new("Расшифрование", 0, assembly.Count));
-            await Parallel.ForEachAsync(assembly.Parts.Values, token, async (fragment, ct) =>
-            {
-                chunks[fragment.Index] = await cipher.DecryptAsync(fragment, ct);
-                lock (chunks)
-                    Volatile.Write(ref received, new("Расшифрование", ++decoded, chunks.Length));
-            });
-            using var content = new MemoryStream();
-            foreach (var chunk in chunks) await content.WriteAsync(chunk, token);
-            content.Position = 0;
-            var message = await JsonSerializer.DeserializeAsync<ChatContent>(content, json, token)
-                ?? throw new ClientError(422, "Не удалось восстановить сообщение.");
-            if (message.Kind is not ("text" or "file") || message.Data is null ||
-                message.Name is null || message.Mime is null)
-                throw new ClientError(422, "Некорректный формат сообщения.");
-            token.ThrowIfCancellationRequested();
-            await SaveReceivedMessageAsync(key, message, token);
-            pending.Remove(key);
-            await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Delivered);
-            Volatile.Write(ref received, new("Получено", chunks.Length, chunks.Length));
-            return new(true, true);
+            await ConfirmFragmentAsync(current, roomId, delivery.Receipt);
+            return result;
         }
-        catch (Exception ex) when (ex is OperationCanceledException or ClientError or JsonException or FormatException or IOException or Microsoft.Data.Sqlite.SqliteException)
+        finally { receiving.Release(); }
+    }
+
+    private async Task<ReceiveResult> ProcessFragmentAsync(Session current, RoomInfo room,
+        EncryptedFragment part, CancellationToken token)
+    {
+        Guid roomId = room.Id;
+        var key = (current.Login, roomId, part.MessageId);
+        if (discarded.Contains(key) || store.Received(current.Login, roomId, part.MessageId))
+            return new(false, true);
+
+        var cipher = Crypto(current, room);
+        cipher.Verify(part);
+        if (part.Count == 0)
         {
-            if (processing is { } key)
-            {
-                Abandon(key);
-                await ReportDeliveryAsync(current, roomId, key.Message,
-                    ex is OperationCanceledException ? DeliveryStates.Undelivered : DeliveryStates.Error);
-            }
-            Volatile.Write(ref received, new(ex is OperationCanceledException ? "Отменено" : "Ошибка получения", 0, 0));
-            throw;
+            Abandon(key);
+            await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Undelivered);
+            Volatile.Write(ref received, new("Отправитель отменил передачу", 0, 0));
+            return new(false, true);
         }
-        finally
+
+        if (part.Attachment)
         {
-            lock (receiveSync) receiveCancellation = null;
-            receiving.Release();
+            bool completed = await ReceiveAttachmentAsync(key, part, cipher, token);
+            if (completed) await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Delivered);
+            return new(completed, true);
+        }
+
+        if (!pending.TryGetValue(key, out var assembly))
+            pending[key] = assembly = new PendingMessage(part.Count);
+        if (part.Count != assembly.Count || part.Index < 0 || part.Index >= assembly.Count)
+            throw new ClientError(422, "Фрагменты сообщения несовместимы.");
+        assembly.Parts.TryAdd(part.Index, part);
+        Volatile.Write(ref received, new("Получение", assembly.Parts.Count, assembly.Count));
+        if (assembly.Parts.Count != assembly.Count) return new(false, true);
+
+        var chunks = new byte[assembly.Count][];
+        int decoded = 0;
+        Volatile.Write(ref received, new("Расшифрование", 0, assembly.Count));
+        await Parallel.ForEachAsync(assembly.Parts.Values, token, async (fragment, ct) =>
+        {
+            chunks[fragment.Index] = await cipher.DecryptAsync(fragment, ct);
+            lock (chunks)
+                Volatile.Write(ref received, new("Расшифрование", ++decoded, chunks.Length));
+        });
+        using var content = new MemoryStream();
+        foreach (var chunk in chunks) await content.WriteAsync(chunk, token);
+        content.Position = 0;
+        var message = await JsonSerializer.DeserializeAsync<ChatContent>(content, json, token)
+            ?? throw new ClientError(422, "Не удалось восстановить сообщение.");
+        if (message.Kind is not ("text" or "file") || message.Data is null ||
+            message.Name is null || message.Mime is null)
+            throw new ClientError(422, "Некорректный формат сообщения.");
+        token.ThrowIfCancellationRequested();
+        await SaveReceivedMessageAsync(key, message, token);
+        pending.Remove(key);
+        await ReportDeliveryAsync(current, roomId, part.MessageId, DeliveryStates.Delivered);
+        Volatile.Write(ref received, new("Получено", chunks.Length, chunks.Length));
+        return new(true, true);
+    }
+
+    private async Task ConfirmFragmentAsync(Session current, Guid room, Guid receipt)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            await relay.RequestAsync<object>(HttpMethod.Put, $"/rooms/{room}/messages/receive/{receipt}",
+                current.Token, null, timeout.Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or ClientError or OperationCanceledException)
+        {
+            // Следующий опрос повторно получит часть, если сервер не принял подтверждение.
         }
     }
 
@@ -464,13 +552,17 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         return true;
     }
 
-    public void CancelSend() => Volatile.Read(ref outgoing)?.Cancel();
+    public void CancelSend(Guid? transferId = null)
+    {
+        var transfer = Volatile.Read(ref outgoing);
+        if (transfer is not null && (transferId is null || transfer.Id == transferId))
+            transfer.Cancel();
+    }
 
     public async Task CancelReceiveAsync(Guid room)
     {
         var current = Current();
-        CancelReceiveRequest();
-        await receiving.WaitAsync();
+        await receiving.WaitAsync(stopping);
         try
         {
             var unfinished = pending.Keys.Concat(attachments.Keys).Distinct()
@@ -481,7 +573,26 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 await ReportDeliveryAsync(current, room, key.Message, DeliveryStates.Undelivered);
             }
 
-            Volatile.Write(ref received, new("Получение приостановлено", 0, 0));
+            if (unfinished.Length > 0)
+                Volatile.Write(ref received, new("Текущий приём отменён", 0, 0));
+        }
+        finally { receiving.Release(); }
+    }
+
+    public void PauseReceive(Guid room)
+    {
+        var current = Current();
+        paused.TryAdd((current.Login, room), 0);
+    }
+
+    public async Task ResumeReceiveAsync(Guid room)
+    {
+        var current = Current();
+        await receiving.WaitAsync(stopping);
+        try
+        {
+            if (paused.TryRemove((current.Login, room), out _))
+                Volatile.Write(ref received, new("Ожидание", 0, 0));
         }
         finally { receiving.Release(); }
     }
@@ -526,11 +637,6 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 store.SetDelivery(current.Login, room, message, false, status);
         }
         catch (Exception ex) when (ex is HttpRequestException or ClientError or OperationCanceledException) { }
-    }
-
-    private void CancelReceiveRequest()
-    {
-        lock (receiveSync) receiveCancellation?.Cancel();
     }
 
     private void Abandon((string Login, Guid Room, Guid Message) key)
@@ -588,9 +694,10 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         public Dictionary<int, EncryptedFragment> Parts { get; } = new();
     }
 
-    private sealed class HostedTransfer(CancellationToken request) : IDisposable
+    private sealed class HostedTransfer(Guid id, CancellationToken stopping) : IDisposable
     {
-        private readonly CancellationTokenSource source = CancellationTokenSource.CreateLinkedTokenSource(request);
+        private readonly CancellationTokenSource source = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        public Guid Id { get; } = id;
         public CancellationToken Token => source.Token;
 
         public void Cancel()

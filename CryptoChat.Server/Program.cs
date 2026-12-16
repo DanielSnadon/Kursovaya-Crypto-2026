@@ -134,6 +134,8 @@ api.MapPost("/rooms/{id:guid}/messages", async (
         var room = state.Room(login, id);
         if (!room.Ready) throw new ChatError(409, "Оба участника должны быть подключены.");
         ValidateFragment(room.Settings, fragment);
+        if (fragment.Count > 0)
+            state.CheckDelivery(id, login, fragment.MessageId);
         await broker.SendAsync(room, room.Peer(login), fragment, token);
         state.TrackDelivery(id, login, fragment);
         return Results.Accepted();
@@ -151,17 +153,45 @@ api.MapPost("/rooms/{id:guid}/messages/receive", async (Guid id, HttpContext con
     {
         var room = state.Room(login, id);
         if (room.Closed || !room.IsOnline(login)) throw new ChatError(409, "Подключись к чату.");
-        await broker.DeliverAsync(room, login, context);
+        string sender = room.Peer(login);
+        var delivery = await broker.ReceiveAsync(room, login,
+            fragment => state.CanDiscardFragment(id, sender, fragment), context.RequestAborted);
+        context.Response.Headers.CacheControl = "no-store";
+        return delivery is null ? Results.NoContent() : Results.Json(delivery);
+    }
+    finally { gate.Release(); }
+});
+
+api.MapPut("/rooms/{id:guid}/messages/receive/{receipt:guid}", async (
+    ClaimsPrincipal user, Guid id, Guid receipt, CancellationToken token) =>
+{
+    string login = Login(user);
+    state.Room(login, id);
+    var gate = broker.RoomLock(id);
+    await gate.WaitAsync(token);
+    try
+    {
+        await broker.ConfirmAsync(id, login, receipt);
+        return Results.NoContent();
     }
     finally { gate.Release(); }
 });
 
 api.MapGet("/rooms/{id:guid}/delivery", (ClaimsPrincipal user, Guid id) =>
     state.DeliveryUpdates(Login(user), id));
-api.MapPut("/rooms/{id:guid}/delivery/{message:guid}", (ClaimsPrincipal user, Guid id, Guid message, DeliveryReceipt receipt) =>
+api.MapPut("/rooms/{id:guid}/delivery/{message:guid}", async (
+    ClaimsPrincipal user, Guid id, Guid message, DeliveryReceipt receipt, CancellationToken token) =>
 {
-    state.RecordReceipt(Login(user), id, message, receipt.Status);
-    return Results.NoContent();
+    string login = Login(user);
+    state.Room(login, id);
+    var gate = broker.RoomLock(id);
+    await gate.WaitAsync(token);
+    try
+    {
+        state.RecordReceipt(login, id, message, receipt.Status);
+        return Results.NoContent();
+    }
+    finally { gate.Release(); }
 });
 
 await app.RunAsync(app.Configuration["Chat:ListenUrl"] ?? "http://127.0.0.1:6767");

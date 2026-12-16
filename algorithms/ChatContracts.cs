@@ -39,6 +39,8 @@ public sealed record EncryptedFragment(Guid MessageId, int Index, int Count, int
         length / AttachmentPartSize + (length % AttachmentPartSize == 0 ? 1 : 2);
 }
 
+public sealed record FragmentDelivery(Guid Receipt, EncryptedFragment Fragment);
+
 public sealed record ChatContent(string Kind, string Name, string Mime, byte[] Data, string? Caption = null);
 public sealed record AttachmentHeader(string Name, string Mime, string? Caption, long Length);
 
