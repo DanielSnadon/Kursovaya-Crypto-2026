@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CryptoChat</title>
   <link rel="stylesheet" href="/chat.css">
-  <script type="module" src="/chat.js?v=5"></script>
+  <script type="module" src="/chat.js?v=6"></script>
 </head>
 <body>
   <header>
@@ -68,7 +68,10 @@
           <textarea name="text" rows="3" aria-describedby="message-length"></textarea>
         </label>
         <small id="message-length"></small>
-        <label>Файл <input name="file" type="file" aria-describedby="attachment-limit"></label>
+        <div class="row">
+          <label>Файл <input name="file" type="file" aria-describedby="attachment-limit"></label>
+          <button id="remove-attachment" type="button" hidden>Убрать файл</button>
+        </div>
         <small id="attachment-limit"></small>
         <button id="send-message">Отправить</button>
       </form>

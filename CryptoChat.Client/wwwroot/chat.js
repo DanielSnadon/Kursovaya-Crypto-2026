@@ -396,9 +396,11 @@ async function changeReceive(actionName) {
 byId('cancel-receive').addEventListener('click', action(() => changeReceive('cancel')));
 byId('pause-receive').addEventListener('click', action(() => changeReceive(paused ? 'resume' : 'pause')));
 function updateSendForm() {
+    const { text: textInput, file: fileInput } = byId('send').elements;
+    const removeAttachment = byId('remove-attachment');
+    removeAttachment.hidden = fileInput.files.length === 0;
+    removeAttachment.disabled = Boolean(sendRequest);
     if (!sendLimits) return false;
-
-    const textInput = byId('send').elements.text;
     let length = 0;
     for (const character of textInput.value) length++;
 
@@ -419,12 +421,21 @@ function checkFileSize(fileInput) {
     if (!file || file.size <= sendLimits.maxFileBytes) return true;
 
     fileInput.value = '';
+    updateSendForm();
     notice('Файл не прикреплён. Максимальный размер — 8 ГиБ.', true);
     return false;
 }
 
 byId('send').elements.text.addEventListener('input', updateSendForm);
-byId('send').elements.file.addEventListener('change', event => checkFileSize(event.currentTarget));
+byId('send').elements.file.addEventListener('change', event => {
+    if (checkFileSize(event.currentTarget)) updateSendForm();
+});
+byId('remove-attachment').addEventListener('click', () => {
+    const fileInput = byId('send').elements.file;
+    fileInput.value = '';
+    updateSendForm();
+    fileInput.focus();
+});
 byId('cancel-send').addEventListener('click', action(async () => {
     const transfer = sendRequest?.id ?? activeSend;
     if (!transfer || cancellingSend) return;
