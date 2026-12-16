@@ -172,8 +172,16 @@ static void ValidateFragment(ChatSettings settings, EncryptedFragment fragment)
 {
     int ivSize = settings.Mode == CryptoLab1.EncryptionMode.Ecb ? 0 : settings.BlockSize;
     int deltaSize = settings.Mode == CryptoLab1.EncryptionMode.RandomDelta ? settings.BlockSize : 0;
-    int partSize = fragment.Attachment ? EncryptedFragment.AttachmentPartSize : EncryptedFragment.PartSize;
-    int maxParts = fragment.Attachment ? int.MaxValue : EncryptedFragment.MaxParts;
+    int partSize = EncryptedFragment.PartSize;
+    if (fragment.Attachment)
+    {
+        partSize = fragment.Index == 0
+            ? EncryptedFragment.AttachmentHeaderSize
+            : EncryptedFragment.AttachmentPartSize;
+    }
+    int maxParts = fragment.Attachment
+        ? (int)EncryptedFragment.AttachmentPartCount(EncryptedFragment.MaxAttachmentBytes)
+        : EncryptedFragment.MaxParts;
     bool validPayload = fragment.Count == 0
         ? fragment.Index == 0 && fragment.PlainLength == 0 && fragment.Ciphertext is { Length: 0 }
         : fragment.Count >= 1 && fragment.Count <= maxParts &&

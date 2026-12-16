@@ -58,7 +58,13 @@ app.Use(async (context, next) =>
 });
 
 var local = app.MapGroup("/local");
-local.MapGet("/session", () => new { login = client.Login, attachmentStorage = "disk" });
+local.MapGet("/session", () => new
+{
+    login = client.Login,
+    attachmentStorage = "disk",
+    maxFileBytes = EncryptedFragment.MaxAttachmentBytes,
+    maxTextCharacters = ChatClient.MaxTextCharacters
+});
 local.MapPost("/register", async (Credentials request, CancellationToken token) =>
 {
     await client.RegisterAsync(request, token);
@@ -111,11 +117,18 @@ local.MapPost("/rooms/{room:guid}/send", async (Guid room, HttpContext context) 
     int captionLength = 0;
     if (context.Request.Headers.TryGetValue("X-Chat-Caption-Length", out var header) &&
         (!file || !int.TryParse(header.ToString(), out captionLength) ||
-         captionLength is < 0 or > EncryptedFragment.AttachmentPartSize ||
-         context.Request.ContentLength is not long bodyLength || captionLength > bodyLength))
+         captionLength < 0 || captionLength > context.Request.ContentLength))
     {
         return Results.BadRequest(new { error = "Некорректная длина подписи к файлу." });
     }
+
+    if (captionLength > ChatClient.MaxTextBytes)
+        throw new ClientError(413, ChatClient.TextTooLong);
+    if (file && context.Request.ContentLength - captionLength > EncryptedFragment.MaxAttachmentBytes)
+        throw new ClientError(413, ChatClient.FileTooLarge);
+    if (!file && context.Request.ContentLength > ChatClient.MaxTextBytes)
+        throw new ClientError(413, ChatClient.TextTooLong);
+
     await client.SendAsync(room, file ? "file" : "text", name, mime,
         context.Request.Body, captionLength, context.RequestAborted);
     return Results.NoContent();

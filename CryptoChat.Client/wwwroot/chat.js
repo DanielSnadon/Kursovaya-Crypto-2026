@@ -17,6 +17,7 @@ let rooms = [];
 let paused = false;
 let refreshing = false;
 let sending = false;
+let sendLimits;
 let receiving = false;
 let receiveController = null;
 let historyGeneration = 0;
@@ -108,7 +109,7 @@ function renderRoom() {
     byId('disconnect').disabled = room.closed || !ownConnection(room);
     byId('disconnect-both').disabled = room.closed || !(room.aliceOnline || room.bobOnline);
     byId('close-room').disabled = room.closed;
-    byId('send-message').disabled = sending || !room.ready;
+    updateSendForm();
     byId('cancel-send').disabled = !sending;
     byId('pause-receive').disabled = room.closed || !ownConnection(room);
     byId('pause-receive').textContent = paused ? 'Возобновить приём' : 'Отменить приём';
@@ -366,6 +367,35 @@ byId('pause-receive').addEventListener('click', action(async () => {
     }
     renderRoom();
 }));
+function updateSendForm() {
+    if (!sendLimits) return false;
+
+    const textInput = byId('send').elements.text;
+    let length = 0;
+    for (const character of textInput.value) length++;
+
+    const maxLength = sendLimits.maxTextCharacters;
+    const tooLong = length > maxLength;
+    const counter = byId('message-length');
+    const label = `${length.toLocaleString('ru-RU')} / ${maxLength.toLocaleString('ru-RU')} символов`;
+    counter.textContent = tooLong ? label + ' — превышен лимит' : label;
+    textInput.setAttribute('aria-invalid', String(tooLong));
+    byId('send-message').disabled = sending || !currentRoom()?.ready || tooLong;
+
+    return !tooLong;
+}
+
+function checkFileSize(fileInput) {
+    const file = fileInput.files[0];
+    if (!file || file.size <= sendLimits.maxFileBytes) return true;
+
+    fileInput.value = '';
+    notice('Файл не прикреплён. Максимальный размер — 8 ГиБ.', true);
+    return false;
+}
+
+byId('send').elements.text.addEventListener('input', updateSendForm);
+byId('send').elements.file.addEventListener('change', event => checkFileSize(event.currentTarget));
 byId('cancel-send').addEventListener('click', action(() => api('/send/cancel', 'POST')));
 byId('send').addEventListener('submit', action(async event => {
     const form = event.currentTarget;
@@ -373,6 +403,12 @@ byId('send').addEventListener('submit', action(async event => {
     const text = form.elements.text.value;
     if (!file && !text.trim()) { notice('Введи сообщение или выбери файл.'); return; }
     if (sending) return;
+    if (!checkFileSize(form.elements.file)) return;
+    if (!updateSendForm()) {
+        notice('Сократи текст до 65 536 символов.', true);
+        return;
+    }
+
     const id = selected;
     sending = true;
     notice();
@@ -406,5 +442,10 @@ setInterval(async () => {
         renderProgress('receive', progress.receive);
     } catch (error) { notice(error.message, true); }
 }, 350);
-api('/session').then(account => { setLogin(account.login); return refresh(); })
-    .catch(error => notice(error.message, true));
+api('/session').then(session => {
+    sendLimits = session;
+    byId('attachment-limit').textContent = 'До 8 ГиБ на файл';
+    setLogin(session.login);
+    updateSendForm();
+    return refresh();
+}).catch(error => notice(error.message, true));

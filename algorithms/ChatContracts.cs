@@ -31,7 +31,9 @@ public sealed record EncryptedFragment(Guid MessageId, int Index, int Count, int
 {
     public const int PartSize = 32 * 1024;
     public const int MaxParts = int.MaxValue / PartSize;
+    public const long MaxAttachmentBytes = 8L * 1024 * 1024 * 1024;
     public const int AttachmentPartSize = 512 * 1024;
+    public const int AttachmentHeaderSize = 1024 * 1024;
 
     public static long AttachmentPartCount(long length) =>
         length / AttachmentPartSize + (length % AttachmentPartSize == 0 ? 1 : 2);

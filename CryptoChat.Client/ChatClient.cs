@@ -5,6 +5,13 @@ using CryptoChat;
 
 internal sealed class ChatClient(ChatRelay relay, ClientStore store)
 {
+    public const int MaxTextCharacters = 65_536;
+    public const int MaxTextBytes = MaxTextCharacters * 4;
+    public const string FileTooLarge = "Размер файла превышает 8 ГиБ.";
+    public const string TextTooLong = "Текст или подпись превышают 65 536 символов.";
+
+    private static readonly UTF8Encoding utf8 = new(false, true);
+
     private readonly JsonSerializerOptions json = new(JsonSerializerDefaults.Web);
     private readonly SemaphoreSlim sending = new(1, 1);
     private readonly SemaphoreSlim receiving = new(1, 1);
@@ -129,8 +136,20 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         try
         {
             Volatile.Write(ref sent, new("Подготовка", 0, 0));
-            byte[] caption = new byte[captionLength];
-            await body.ReadExactlyAsync(caption, token);
+            string? caption = null;
+            if (captionLength > 0)
+            {
+                var captionBytes = new byte[captionLength];
+                try
+                {
+                    await body.ReadExactlyAsync(captionBytes, token);
+                }
+                catch (EndOfStreamException)
+                {
+                    throw new ClientError(400, "Тело запроса короче указанной длины подписи.");
+                }
+                caption = DecodeText(captionBytes);
+            }
 
             byte[] initial;
             if (attachment)
@@ -140,27 +159,25 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
                     FileShare.None, 65536, useAsync: true))
                 {
-                    await body.CopyToAsync(file, token);
-                    length = file.Length;
+                    length = await CopyWithLimitAsync(body, file, EncryptedFragment.MaxAttachmentBytes, FileTooLarge, token);
                 }
-                long partCount = EncryptedFragment.AttachmentPartCount(length);
-                if (partCount > int.MaxValue) throw new ClientError(413, "Слишком много частей файла.");
 
-                var header = new AttachmentHeader(name, mime,
-                    caption.Length == 0 ? null : Encoding.UTF8.GetString(caption), length);
+                var header = new AttachmentHeader(name, mime, caption, length);
                 initial = JsonSerializer.SerializeToUtf8Bytes(header, json);
-                if (initial.Length > EncryptedFragment.AttachmentPartSize)
-                    throw new ClientError(413, "Подпись к файлу слишком длинная.");
+                if (initial.Length > EncryptedFragment.AttachmentHeaderSize)
+                    throw new ClientError(413, "Описание вложения слишком большое.");
 
-                count = (int)partCount;
+                count = (int)EncryptedFragment.AttachmentPartCount(length);
                 store.SaveAttachment(current.Login, roomId, id, true, header, temporary);
                 temporary = null;
             }
             else
             {
                 using var input = new MemoryStream();
-                await body.CopyToAsync(input, token);
-                var content = new ChatContent(kind, name, mime, input.ToArray());
+                await CopyWithLimitAsync(body, input, MaxTextBytes, TextTooLong, token);
+                byte[] textBytes = input.ToArray();
+                DecodeText(textBytes);
+                var content = new ChatContent(kind, name, mime, textBytes);
                 initial = JsonSerializer.SerializeToUtf8Bytes(content, json);
                 count = (initial.Length - 1) / EncryptedFragment.PartSize + 1;
                 store.SaveText(current.Login, roomId, id, true, content.Data);
@@ -244,6 +261,47 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
                 part, token);
             Volatile.Write(ref sent, new("Передача", ++published, count));
         }
+    }
+
+    private static async Task<long> CopyWithLimitAsync(Stream source, Stream destination, long maxBytes,
+        string errorMessage, CancellationToken token)
+    {
+        var buffer = new byte[64 * 1024];
+        long bytesCopied = 0;
+        while (true)
+        {
+            int bytesToRead = (int)Math.Min(buffer.Length, maxBytes - bytesCopied + 1);
+            int bytesRead = await source.ReadAsync(buffer.AsMemory(0, bytesToRead), token);
+            if (bytesRead == 0)
+                return bytesCopied;
+            if (bytesRead > maxBytes - bytesCopied)
+                throw new ClientError(413, errorMessage);
+
+            await destination.WriteAsync(buffer.AsMemory(0, bytesRead), token);
+            bytesCopied += bytesRead;
+        }
+    }
+
+    private static string DecodeText(byte[] bytes)
+    {
+        string text;
+        try
+        {
+            text = utf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new ClientError(400, "Текст должен быть в кодировке UTF-8.");
+        }
+
+        int characters = 0;
+        foreach (var character in text.EnumerateRunes())
+        {
+            if (++characters > MaxTextCharacters)
+                throw new ClientError(413, TextTooLong);
+        }
+
+        return text;
     }
 
     public async Task<ReceiveResult> ReceiveAsync(Guid roomId, CancellationToken requestToken)
@@ -366,6 +424,8 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
             if (header.Name is null || header.Mime is null || header.Length < 0 ||
                 EncryptedFragment.AttachmentPartCount(header.Length) != part.Count)
                 throw new ClientError(422, "Некорректное описание файла.");
+            if (header.Length > EncryptedFragment.MaxAttachmentBytes)
+                throw new ClientError(413, FileTooLarge);
 
             string path = store.TemporaryAttachment();
             using (File.Open(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
@@ -413,7 +473,9 @@ internal sealed class ChatClient(ChatRelay relay, ClientStore store)
         await receiving.WaitAsync();
         try
         {
-            foreach (var key in pending.Keys.Where(key => key.Login == current.Login && key.Room == room).ToArray())
+            var unfinished = pending.Keys.Concat(attachments.Keys).Distinct()
+                .Where(key => key.Login == current.Login && key.Room == room).ToArray();
+            foreach (var key in unfinished)
             {
                 Abandon(key);
                 await ReportDeliveryAsync(current, room, key.Message, DeliveryStates.Undelivered);
